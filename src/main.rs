@@ -335,7 +335,20 @@ impl FramerateChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+// Missing fields (older presets) take their defaults instead of failing.
+#[serde(default)]
 pub struct ParamLocks {
+    // Skin source: while locked (default), Random never changes the skin
+    // source nor moves the painter off Skin. Only the user changes it.
+    #[serde(default = "default_true")]
+    pub skin_source:    bool,
+    // Jewel / ghost groups Random varies.
+    pub jewel_pattern:  bool,
+    pub jewel_palette:  bool,
+    pub jewel_motion:   bool,
+    pub jewel_shading:  bool,
+    pub jewel_halos:    bool,
+    pub ghost:          bool,
     // Geometry
     pub painter_kind: bool,
     pub current_shape: bool,
@@ -682,7 +695,7 @@ impl Default for VisualParams {
             reactive_mode_aggressiveness: 0.5,
             party_mode_enabled: false,
             party_mode_aggressiveness: 0.75,
-            locks: ParamLocks::default(),
+            locks: ParamLocks { skin_source: true, ..ParamLocks::default() },
             export_resolution: ResolutionPreset::HD720,
             export_framerate:  FramerateChoice::Fps60,
             export_live_preview: true,
@@ -8325,7 +8338,9 @@ impl GpuState {
 
     fn randomize_all_params(&mut self) {
         let mut rng = rand::thread_rng();
-        randomize_params(&mut self.params, &mut rng);
+        let has_image = self.skin_source_image.is_some();
+        randomize_scene(&mut self.params, &mut self.jewel_params, &mut self.ghost_params,
+                        &mut self.skin_source, has_image, &mut rng);
     }
 
     fn build_panel_resources(&self, n: usize) -> Vec<PanelExportResources> {
@@ -8636,7 +8651,51 @@ impl GpuState {
 }
 
 fn randomize_params(params: &mut VisualParams, rng: &mut impl rand::Rng) {
-    use rand::Rng;
+    // Skin-source lock: an active Skin painter is never randomized away.
+    let keep_skin = params.locks.skin_source && params.painter_kind == PainterKind::Skin;
+    randomize_params_inner(params, rng);
+    if keep_skin { params.painter_kind = PainterKind::Skin; }
+}
+
+/// Random for the whole scene: VisualParams (per-field locks) plus the
+/// jewel skin and spark ghost (group locks). Pure — unit-testable.
+fn randomize_scene(
+    params: &mut VisualParams,
+    jewel: &mut jewel::JewelSkinParams,
+    ghost: &mut ghost::GhostParams,
+    skin_source: &mut jewel::SkinSource,
+    has_image_skin: bool,
+    rng: &mut impl rand::Rng,
+) {
+    randomize_params(params, rng);
+    let l = params.locks;
+    if !l.skin_source && params.painter_kind == PainterKind::Skin {
+        *skin_source = if has_image_skin && rng.gen_bool(0.5) {
+            jewel::SkinSource::Image
+        } else {
+            jewel::SkinSource::Jewel
+        };
+    }
+    jewel.randomize_locked(rng, &jewel::JewelLocks {
+        pattern: l.jewel_pattern,
+        palette: l.jewel_palette,
+        motion:  l.jewel_motion,
+        shading: l.jewel_shading,
+        halos:   l.jewel_halos,
+    });
+    if !l.ghost { ghost.randomize(rng); }
+}
+
+/// Set every lock on or off ("Lock all / Unlock all").
+fn set_all_locks(locks: &mut ParamLocks, on: bool) {
+    let mut v = serde_json::to_value(*locks).expect("locks serialize");
+    if let Some(o) = v.as_object_mut() {
+        for (_, b) in o.iter_mut() { if b.is_boolean() { *b = on.into(); } }
+    }
+    *locks = serde_json::from_value(v).expect("locks deserialize");
+}
+
+fn randomize_params_inner(params: &mut VisualParams, rng: &mut impl rand::Rng) {
     if !params.locks.painter_kind {
         params.painter_kind = match rng.gen_range(0u8..7) {
             0 => PainterKind::HueStripe,
@@ -10005,6 +10064,7 @@ impl ApplicationHandler for App {
                         ParamChange::PainterKind(v)          => gpu.params.painter_kind = v,
                         ParamChange::Jewel(p)                => gpu.jewel_params = p,
                         ParamChange::Ghost(p)                => gpu.ghost_params = p,
+                        ParamChange::SetAllLocks(on)         => set_all_locks(&mut gpu.params.locks, on),
                         ParamChange::SkinCropOffset(v) => {
                             gpu.crop_y_offset = v;
                             let (tw, th) = painter_target_dims(&gpu.params);
@@ -10058,6 +10118,13 @@ impl ApplicationHandler for App {
                             use menu_bar::LockTarget;
                             match target {
                                 LockTarget::PainterKind        => gpu.params.locks.painter_kind        = !gpu.params.locks.painter_kind,
+                                LockTarget::SkinSource   => gpu.params.locks.skin_source   = !gpu.params.locks.skin_source,
+                                LockTarget::JewelPattern => gpu.params.locks.jewel_pattern = !gpu.params.locks.jewel_pattern,
+                                LockTarget::JewelPalette => gpu.params.locks.jewel_palette = !gpu.params.locks.jewel_palette,
+                                LockTarget::JewelMotion  => gpu.params.locks.jewel_motion  = !gpu.params.locks.jewel_motion,
+                                LockTarget::JewelShading => gpu.params.locks.jewel_shading = !gpu.params.locks.jewel_shading,
+                                LockTarget::JewelHalos   => gpu.params.locks.jewel_halos   = !gpu.params.locks.jewel_halos,
+                                LockTarget::Ghost        => gpu.params.locks.ghost         = !gpu.params.locks.ghost,
                                 LockTarget::CurrentShape       => gpu.params.locks.current_shape       = !gpu.params.locks.current_shape,
                                 LockTarget::FoldCount          => gpu.params.locks.fold_count          = !gpu.params.locks.fold_count,
                                 LockTarget::Zoom               => gpu.params.locks.zoom               = !gpu.params.locks.zoom,
@@ -10377,6 +10444,74 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn jewel_scene() -> (VisualParams, jewel::JewelSkinParams, ghost::GhostParams, jewel::SkinSource) {
+        let mut p = VisualParams::default();
+        p.painter_kind = PainterKind::Skin;
+        (p, jewel::JewelSkinParams::default(), ghost::GhostParams::default(), jewel::SkinSource::Jewel)
+    }
+
+    #[test]
+    fn random_50x_with_skin_locked_stays_jewel_and_changes_look() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let (mut p, mut j, mut g, mut src) = jewel_scene();
+        assert!(p.locks.skin_source, "skin source is locked by default");
+        for i in 0..50 {
+            let before = j;
+            randomize_scene(&mut p, &mut j, &mut g, &mut src, true, &mut rng);
+            assert_eq!(src, jewel::SkinSource::Jewel, "iteration {i}");
+            assert_eq!(p.painter_kind, PainterKind::Skin, "iteration {i}");
+            assert_ne!(j, before, "look must change on iteration {i}");
+            assert!((0.7..=1.5).contains(&j.three_d));
+        }
+    }
+
+    #[test]
+    fn random_with_palette_locked_holds_palette_only() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let (mut p, mut j, mut g, mut src) = jewel_scene();
+        p.locks.jewel_palette = true;
+        j.palette = 3;
+        let mut seeds = std::collections::HashSet::new();
+        for _ in 0..50 {
+            randomize_scene(&mut p, &mut j, &mut g, &mut src, true, &mut rng);
+            assert_eq!(j.palette, 3);
+            seeds.insert(j.seed);
+        }
+        assert!(seeds.len() > 40, "everything else keeps changing");
+    }
+
+    #[test]
+    fn random_can_change_skin_once_unlocked() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let (mut p, mut j, mut g, mut src) = jewel_scene();
+        p.locks.skin_source = false;
+        let mut left_jewel = false;
+        for _ in 0..50 {
+            randomize_scene(&mut p, &mut j, &mut g, &mut src, true, &mut rng);
+            if p.painter_kind != PainterKind::Skin || src != jewel::SkinSource::Jewel {
+                left_jewel = true;
+            }
+            p.painter_kind = PainterKind::Skin;
+            src = jewel::SkinSource::Jewel;
+        }
+        assert!(left_jewel);
+    }
+
+    #[test]
+    fn lock_all_unlock_all_and_old_preset_locks() {
+        let mut l = ParamLocks::default();
+        set_all_locks(&mut l, true);
+        assert!(l.skin_source && l.jewel_palette && l.painter_kind && l.zoom && l.ghost);
+        set_all_locks(&mut l, false);
+        assert!(!l.skin_source && !l.jewel_palette && !l.painter_kind);
+        // An older preset's locks object lacks the new fields.
+        let old: ParamLocks = serde_json::from_str(r#"{"painter_kind": true}"#).unwrap();
+        assert!(old.painter_kind && old.skin_source && !old.jewel_palette);
+    }
 
     #[test]
     fn fresh_defaults_have_both_distortion_tools_on() {

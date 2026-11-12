@@ -125,6 +125,21 @@ impl Default for GhostParams {
     }
 }
 
+impl GhostParams {
+    /// Random within tasteful ranges; on/off and shading toggles are left alone.
+    pub fn randomize(&mut self, rng: &mut impl rand::Rng) {
+        self.opacity = rng.gen_range(0.4..0.8);
+        self.stretch = rng.gen_range(0.3..1.2);
+        self.decay   = rng.gen_range(0.85..0.95);
+        self.blur    = rng.gen_range(0.3..1.2);
+        self.follows = GhostFollows::ALL[rng.gen_range(0..GhostFollows::ALL.len())];
+        // Pastel tint from a random hue.
+        let h = rng.gen_range(0.0..1.0f32);
+        let c = |o: f32| 0.65 + 0.35 * (std::f32::consts::TAU * (h + o)).cos().max(-1.0);
+        self.tint = [c(0.0), c(0.33), c(0.67)];
+    }
+}
+
 // ── GPU uniforms (flat f32, whole vec4s — CLAUDE.md) ─────────────────────────
 
 #[repr(C)]

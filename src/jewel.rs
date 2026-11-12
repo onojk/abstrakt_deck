@@ -234,17 +234,61 @@ impl Default for JewelSkinParams {
 }
 
 impl JewelSkinParams {
+    /// Randomize everything (the panel's "Randomize all" button).
     pub fn randomize(&mut self, rng: &mut impl rand::Rng) {
-        self.family      = JewelFamily::ALL[rng.gen_range(0..JewelFamily::ALL.len())];
-        self.palette     = rng.gen_range(0..PALETTE_NAMES.len() as u32);
-        self.seed        = rng.gen();
-        self.scale       = rng.gen_range(3.0..10.0);
-        self.depth       = rng.gen_range(0.6..1.6);
-        self.gloss       = rng.gen_range(0.4..1.0);
-        self.iridescence = rng.gen_range(0.2..1.0);
-        self.warp        = rng.gen_range(0.1..0.7);
-        self.motion      = MotionMode::ALL[rng.gen_range(0..MotionMode::ALL.len())];
+        self.randomize_locked(rng, &JewelLocks::default());
     }
+
+    /// Random WITHIN the jewel skin, skipping locked groups. Ranges are kept
+    /// tasteful — never flat, never maxed (e.g. 3D amount 0.7–1.5).
+    pub fn randomize_locked(&mut self, rng: &mut impl rand::Rng, l: &JewelLocks) {
+        if !l.pattern {
+            self.family = JewelFamily::ALL[rng.gen_range(0..JewelFamily::ALL.len())];
+            self.seed   = rng.gen();
+            self.scale  = rng.gen_range(4.0..9.0);
+            self.warp   = rng.gen_range(0.15..0.6);
+        }
+        if !l.palette {
+            self.palette = rng.gen_range(0..PALETTE_NAMES.len() as u32);
+        }
+        if !l.motion {
+            self.motion      = MotionMode::ALL[rng.gen_range(0..MotionMode::ALL.len())];
+            self.roll_speed  = rng.gen_range(0.2..0.9) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+            self.roll_bands  = rng.gen_range(1..=3);
+            self.spin_rate   = rng.gen_range(0.2..1.2);
+            self.churn       = rng.gen_range(0.2..0.9);
+            self.slither_amp = rng.gen_range(0.03..0.15);
+        }
+        if !l.shading {
+            self.three_d        = rng.gen_range(0.7..1.5);
+            self.depth          = rng.gen_range(0.7..1.5);
+            self.gloss          = rng.gen_range(0.4..0.95);
+            self.iridescence    = rng.gen_range(0.2..1.0);
+            self.light          = rng.gen_range(0.8..1.2);
+            self.ambient        = rng.gen_range(0.1..0.35);
+            self.specular       = rng.gen_range(0.6..1.5);
+            self.reflection     = rng.gen_range(0.6..1.4);
+            self.ao             = rng.gen_range(0.6..1.4);
+            self.shade_contrast = rng.gen_range(0.8..1.4);
+            self.glints         = rng.gen_range(0.2..1.0);
+        }
+        if !l.halos {
+            self.halo_on       = rng.gen_bool(0.8);
+            self.halo_size_min = rng.gen_range(0.2..0.5);
+            self.halo_k        = rng.gen_range(0.06..0.2);
+            self.halo_keyline  = rng.gen_bool(0.3);
+        }
+    }
+}
+
+/// Which jewel groups Random must leave alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JewelLocks {
+    pub pattern: bool,
+    pub palette: bool,
+    pub motion:  bool,
+    pub shading: bool,
+    pub halos:   bool,
 }
 
 /// Per-frame audio drive. Live and export fill this from their own analysers.

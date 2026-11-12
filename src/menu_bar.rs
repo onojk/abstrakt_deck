@@ -6,6 +6,13 @@ use winit::window::Window;
 #[derive(Debug, Clone, Copy)]
 pub enum LockTarget {
     PainterKind,
+    SkinSource,
+    JewelPattern,
+    JewelPalette,
+    JewelMotion,
+    JewelShading,
+    JewelHalos,
+    Ghost,
     CurrentShape,
     FoldCount,
     Zoom,
@@ -128,6 +135,8 @@ pub enum MenuAction {
 pub enum ParamChange {
     Jewel(crate::jewel::JewelSkinParams),
     Ghost(crate::ghost::GhostParams),
+    /// Lock all / Unlock all (Random menu).
+    SetAllLocks(bool),
     FoldCount(f32),
     Zoom(f32),
     RotationSpeedScale(f32),
@@ -546,10 +555,10 @@ impl MenuBar {
                                 &mut frame_actions,
                             );
                             ui.separator();
-                            Self::jewel_section(ui, &mut jewel_p, jewel_active,
+                            Self::jewel_section(ui, &mut jewel_p, jewel_active, &current_params.locks,
                                 &mut frame_changes, &mut frame_actions);
                             ui.separator();
-                            Self::ghost_section(ui, &mut ghost_p, &mut frame_changes);
+                            Self::ghost_section(ui, &mut ghost_p, &current_params.locks, &mut frame_changes);
                             ui.separator();
                             Self::audio_player_section(
                                 ui,
@@ -2434,6 +2443,14 @@ impl MenuBar {
     ) {
         ui.collapsing("Modes", |ui| {
             ui.label("Random Mode  (N)");
+            ui.horizontal(|ui| {
+                if ui.button("🔒 Lock all").on_hover_text("Random changes nothing until unlocked").clicked() {
+                    changes.push(ParamChange::SetAllLocks(true));
+                }
+                if ui.button("🔓 Unlock all").on_hover_text("Includes the skin-source lock").clicked() {
+                    changes.push(ParamChange::SetAllLocks(false));
+                }
+            });
             let mut r_en = params.random_mode_enabled;
             if ui.checkbox(&mut r_en, "Enable").changed() {
                 changes.push(ParamChange::RandomModeEnabled(r_en));
@@ -2762,6 +2779,19 @@ impl MenuBar {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Bold group heading with a lock icon; locked groups are skipped by Random.
+    fn group_lock(ui: &mut egui::Ui, locked: bool, target: LockTarget, title: &str, changes: &mut Vec<ParamChange>) {
+        ui.horizontal(|ui| {
+            if Self::lock_button(ui, locked)
+                .on_hover_text("Locked groups are skipped by Random")
+                .clicked()
+            {
+                changes.push(ParamChange::ToggleLock(target));
+            }
+            ui.label(egui::RichText::new(title).strong());
+        });
+    }
+
     fn shade_block(ui: &mut egui::Ui, s: &mut crate::ghost::ShadeParams) {
         ui.add(egui::Slider::new(&mut s.three_d, 0.0..=2.0).text("3D amount (macro)"));
         ui.add(egui::Slider::new(&mut s.depth, 0.0..=3.0).text("Depth"));
@@ -2777,11 +2807,13 @@ impl MenuBar {
     fn ghost_section(
         ui: &mut egui::Ui,
         p: &mut crate::ghost::GhostParams,
+        locks: &crate::ParamLocks,
         changes: &mut Vec<ParamChange>,
     ) {
         use crate::ghost::GhostFollows;
         ui.collapsing("Spark Ghost & Detail Shading", |ui| {
             let before = *p;
+            Self::group_lock(ui, locks.ghost, LockTarget::Ghost, "Ghost settings", changes);
             ui.label(egui::RichText::new("Applies to Explosions sparks").small().weak());
             ui.checkbox(&mut p.enabled, "Ghost (spaghettification) on");
             ui.add(egui::Slider::new(&mut p.opacity, 0.0..=1.0).text("Opacity"));
@@ -2816,6 +2848,7 @@ impl MenuBar {
         ui: &mut egui::Ui,
         p: &mut crate::jewel::JewelSkinParams,
         active: bool,
+        locks: &crate::ParamLocks,
         changes: &mut Vec<ParamChange>,
         actions: &mut Vec<MenuAction>,
     ) {
@@ -2823,6 +2856,16 @@ impl MenuBar {
         ui.collapsing("Jewel Skin", |ui| {
             let before = *p;
             ui.horizontal(|ui| {
+                if Self::lock_button(ui, locks.skin_source)
+                    .on_hover_text(if locks.skin_source {
+                        "Skin source is protected from Random (click to let Random change it)"
+                    } else {
+                        "Random may change the skin source (click to protect it)"
+                    })
+                    .clicked()
+                {
+                    changes.push(ParamChange::ToggleLock(LockTarget::SkinSource));
+                }
                 ui.label("Skin source:");
                 if ui.selectable_label(!active, "Image").clicked() && active {
                     actions.push(MenuAction::UseImageSkin);
@@ -2831,11 +2874,13 @@ impl MenuBar {
                     actions.push(MenuAction::UseJewelSkin);
                 }
             });
+            Self::group_lock(ui, locks.jewel_pattern, LockTarget::JewelPattern, "Pattern (family, seed, scale, warp)", changes);
             egui::ComboBox::from_label("Family")
                 .selected_text(p.family.name())
                 .show_ui(ui, |ui| {
                     for f in JewelFamily::ALL { ui.selectable_value(&mut p.family, f, f.name()); }
                 });
+            Self::group_lock(ui, locks.jewel_palette, LockTarget::JewelPalette, "Palette", changes);
             egui::ComboBox::from_label("Palette")
                 .selected_text(PALETTE_NAMES[p.palette as usize % PALETTE_NAMES.len()])
                 .show_ui(ui, |ui| {
@@ -2862,7 +2907,7 @@ impl MenuBar {
             ui.add(egui::Slider::new(&mut p.slices_per_sec, 0.0..=60.0).text("Slices / sec"));
             ui.add(egui::Slider::new(&mut p.slice_rows, 1..=32).text("Rows / slice"));
 
-            ui.label(egui::RichText::new("Motion").strong());
+            Self::group_lock(ui, locks.jewel_motion, LockTarget::JewelMotion, "Motion", changes);
             ui.add(egui::Slider::new(&mut p.slither_amp, 0.0..=0.3).text("Slither amp"));
             ui.add(egui::Slider::new(&mut p.slither_freq, 0.0..=3.0).text("Slither freq"));
             ui.add(egui::Slider::new(&mut p.roll_speed, -2.0..=2.0).text("Roll speed"));
@@ -2874,7 +2919,7 @@ impl MenuBar {
             ui.checkbox(&mut p.morph_on_onset, "Morph on big onset");
             ui.add(egui::Slider::new(&mut p.audio_amount, 0.0..=2.0).text("Audio amount"));
 
-            ui.label(egui::RichText::new("Shading").strong());
+            Self::group_lock(ui, locks.jewel_shading, LockTarget::JewelShading, "Shading", changes);
             ui.add(egui::Slider::new(&mut p.three_d, 0.0..=2.0).text("3D amount (macro)"))
                 .on_hover_text("Scales depth, specular, AO and shade contrast together");
             ui.add(egui::Slider::new(&mut p.depth, 0.0..=3.0).text("Depth"));
@@ -2889,7 +2934,7 @@ impl MenuBar {
             ui.add(egui::Slider::new(&mut p.shade_contrast, 0.0..=2.0).text("Shade contrast"));
             ui.label(egui::RichText::new("Overall contrast: Effects → Contrast").small().weak());
 
-            ui.label(egui::RichText::new("Contrast halos").strong());
+            Self::group_lock(ui, locks.jewel_halos, LockTarget::JewelHalos, "Contrast halos", changes);
             ui.checkbox(&mut p.halo_on, "Halos on");
             ui.add(egui::Slider::new(&mut p.halo_size_min, 0.0..=1.0).text("Size threshold"));
             ui.add(egui::Slider::new(&mut p.halo_k, 0.0..=0.5).text("Width (× size)"));
