@@ -34,6 +34,8 @@ pub struct Explosion {
     pub tremble_amp:  f32,  // peak oscillation amplitude (UV units)
     pub tremble_freq: f32,  // oscillation frequency (Hz)
     pub drag_k:       f32,  // drag coefficient for analytic integral
+    /// Spawn serial (set by ExplosionSystem) — basis for stable chunk ids.
+    pub serial:       u32,
 }
 
 impl Explosion {
@@ -96,7 +98,7 @@ impl Explosion {
             }
         }).collect();
 
-        Self { chunks, elapsed: 0.0, tremble_amp, tremble_freq, drag_k }
+        Self { chunks, elapsed: 0.0, tremble_amp, tremble_freq, drag_k, serial: 0 }
     }
 
     pub fn is_done(&self) -> bool {
@@ -114,6 +116,10 @@ pub struct ChunkFrame {
     pub alpha:    f32,        // 0..1 opacity
     pub size:     f32,        // half-extent in screen-height UV units
     pub tumble:   f32,        // current rotation angle (radians)
+    /// Stable id (explosion serial × 1024 + chunk index) for beat-flash subsets.
+    pub id:       u32,
+    /// Beat-flash amount; 0 = drawn exactly as before. Filled in by the caller.
+    pub flash:    f32,
 }
 
 pub struct ExplosionSystem {
@@ -122,6 +128,7 @@ pub struct ExplosionSystem {
     next_fire_at:   f32,
     interval_min:   f32,
     interval_max:   f32,
+    spawned:        u32,
 }
 
 impl ExplosionSystem {
@@ -132,6 +139,7 @@ impl ExplosionSystem {
             next_fire_at: 0.0,
             interval_min: 3.0,
             interval_max: 8.0,
+            spawned:      0,
         }
     }
 
@@ -159,7 +167,10 @@ impl ExplosionSystem {
         for e in &mut self.explosions { e.elapsed += dt; }
 
         if fire && self.clock >= self.next_fire_at {
-            self.explosions.push(Explosion::new(rng, aspect, chunk_count, chunk_size, tremble_dur, flyout_dur));
+            let mut e = Explosion::new(rng, aspect, chunk_count, chunk_size, tremble_dur, flyout_dur);
+            e.serial = self.spawned;
+            self.spawned = self.spawned.wrapping_add(1);
+            self.explosions.push(e);
             self.next_fire_at = self.clock + rng.gen_range(self.interval_min..=self.interval_max);
         }
     }
@@ -173,7 +184,8 @@ impl ExplosionSystem {
             let freq = expl.tremble_freq;
             let k    = expl.drag_k;
 
-            for c in &expl.chunks {
+            for (ci, c) in expl.chunks.iter().enumerate() {
+                let id = expl.serial.wrapping_mul(1024).wrapping_add(ci as u32);
                 if t < c.release_at {
                     // Phase 1: Tremble — near-invisible ramp so burst reads as seamless
                     let alpha = (t / c.release_at).powi(2);
@@ -182,7 +194,7 @@ impl ExplosionSystem {
                         c.home_uv[0] + c.tremble_dir[0] * tv,
                         c.home_uv[1] + c.tremble_dir[1] * tv,
                     ];
-                    out.push(ChunkFrame { uv, alpha, size: c.size, tumble: c.tumble_speed * t });
+                    out.push(ChunkFrame { uv, alpha, size: c.size, tumble: c.tumble_speed * t, id, flash: 0.0 });
                 } else {
                     // Phase 2+3: Flyout + Fade
                     let fly_t = t - c.release_at;
@@ -198,7 +210,7 @@ impl ExplosionSystem {
                         c.home_uv[1] + c.launch_vel[1] * s + c.release_disp[1] * blend,
                     ];
                     let alpha = (1.0 - fly_t / c.lifetime).powi(2);
-                    out.push(ChunkFrame { uv, alpha, size: c.size, tumble: c.tumble_speed * t });
+                    out.push(ChunkFrame { uv, alpha, size: c.size, tumble: c.tumble_speed * t, id, flash: 0.0 });
                 }
             }
         }

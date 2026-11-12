@@ -416,7 +416,7 @@ impl SparkGhost {
                 })],
                 depth_stencil_attachment: None, occlusion_query_set: None, timestamp_writes: None,
             });
-            if f.n_verts > 0 { overlay.render(&mut pass, &scene_bg, f.n_verts); }
+            if f.n_verts > 0 { overlay.render_ghost(&mut pass, &scene_bg, f.n_verts); }
         }
         let mut chain: &wgpu::TextureView = &self.src.v;
 

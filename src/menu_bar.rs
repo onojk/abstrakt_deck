@@ -13,6 +13,7 @@ pub enum LockTarget {
     JewelShading,
     JewelHalos,
     Ghost,
+    BeatFlash,
     CurrentShape,
     FoldCount,
     Zoom,
@@ -135,6 +136,7 @@ pub enum MenuAction {
 pub enum ParamChange {
     Jewel(crate::jewel::JewelSkinParams),
     Ghost(crate::ghost::GhostParams),
+    BeatFlash(crate::beat_flash::BeatFlashParams),
     /// Lock all / Unlock all (Random menu).
     SetAllLocks(bool),
     FoldCount(f32),
@@ -276,6 +278,7 @@ pub struct MenuBar {
     pub distortion_stashed: bool,
     /// UI mirror of GpuState::ghost_params.
     pub ghost_params: crate::ghost::GhostParams,
+    pub beat_flash_params: crate::beat_flash::BeatFlashParams,
     pub player_info: Option<PlayerInfo>,
     pub export_progress: Option<ExportProgress>,
     /// Editable lyric text in the Lyrics box — not applied until the user clicks Apply.
@@ -315,6 +318,7 @@ impl MenuBar {
             jewel_active: false,
             distortion_stashed: false,
             ghost_params: crate::ghost::GhostParams::default(),
+            beat_flash_params: crate::beat_flash::BeatFlashParams::default(),
             player_info: None,
             export_progress: None,
             // Seed the box with the same source the live corpus uses at startup,
@@ -426,6 +430,7 @@ impl MenuBar {
         let jewel_active = self.jewel_active;
         let distortion_stashed = self.distortion_stashed;
         let mut ghost_p = self.ghost_params;
+        let mut flash_p = self.beat_flash_params;
         // Lyric box state moved out for the egui closure; written back below.
         let mut lyric_buf    = std::mem::take(&mut self.lyric_input_buffer);
         let mut lyric_status = std::mem::take(&mut self.lyric_status);
@@ -560,6 +565,8 @@ impl MenuBar {
                             ui.separator();
                             Self::ghost_section(ui, &mut ghost_p, &current_params.locks, &mut frame_changes);
                             ui.separator();
+                            Self::beat_flash_section(ui, &mut flash_p, &current_params.locks, &mut frame_changes);
+                            ui.separator();
                             Self::audio_player_section(
                                 ui,
                                 player_info_snap.as_ref(),
@@ -603,6 +610,7 @@ impl MenuBar {
         self.qbist_detail = current_qbist_detail;
         self.jewel_params = jewel_p;
         self.ghost_params = ghost_p;
+        self.beat_flash_params = flash_p;
         self.lyric_input_buffer = lyric_buf;
         self.lyric_status = lyric_status;
         self.pending_actions.append(&mut frame_actions);
@@ -2802,6 +2810,40 @@ impl MenuBar {
         ui.add(egui::Slider::new(&mut s.reflection, 0.0..=2.0).text("Reflection"));
         ui.add(egui::Slider::new(&mut s.ao, 0.0..=2.0).text("AO / cavity"));
         ui.add(egui::Slider::new(&mut s.shade_contrast, 0.0..=2.0).text("Shade contrast"));
+    }
+
+    fn beat_flash_section(
+        ui: &mut egui::Ui,
+        p: &mut crate::beat_flash::BeatFlashParams,
+        locks: &crate::ParamLocks,
+        changes: &mut Vec<ParamChange>,
+    ) {
+        use crate::beat_flash::{FlashMode, FlashSync};
+        ui.collapsing("Beat Flash (sparks only)", |ui| {
+            let before = *p;
+            Self::group_lock(ui, locks.beat_flash, LockTarget::BeatFlash, "Beat flash", changes);
+            ui.label(egui::RichText::new("Locks to the tempo/PLL beat; skin, halos and distortion never flash. Needs a detected tempo.").small().weak());
+            ui.checkbox(&mut p.enabled, "Beat flash on");
+            egui::ComboBox::from_label("Mode")
+                .selected_text(p.mode.name())
+                .show_ui(ui, |ui| {
+                    for m in FlashMode::ALL { ui.selectable_value(&mut p.mode, m, m.name()); }
+                });
+            egui::ComboBox::from_label("Sync")
+                .selected_text(p.sync.name())
+                .show_ui(ui, |ui| {
+                    for s in FlashSync::ALL { ui.selectable_value(&mut p.sync, s, s.name()); }
+                });
+            ui.add(egui::Slider::new(&mut p.subset, 0.05..=1.0).text("Subset per beat"));
+            ui.add(egui::Slider::new(&mut p.intensity, 0.0..=2.0).text("Intensity"));
+            ui.add(egui::Slider::new(&mut p.decay, 0.05..=0.6).text("Decay (s)"));
+            ui.add(egui::Slider::new(&mut p.downbeat_accent, 0.0..=2.0).text("Downbeat accent"));
+            ui.add(egui::Slider::new(&mut p.ghost_echo, 0.0..=1.0).text("Ghost echo"));
+            ui.checkbox(&mut p.white_core, "White-hot core");
+            if *p != before {
+                changes.push(ParamChange::BeatFlash(*p));
+            }
+        });
     }
 
     fn ghost_section(

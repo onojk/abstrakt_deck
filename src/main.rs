@@ -30,6 +30,7 @@ mod blocklist;
 mod text;
 mod jewel;
 mod ghost;
+mod beat_flash;
 use audio::{AudioCapture, AudioEvent};
 use help_overlay::HelpOverlay;
 use menu_bar::{ExportProgress, MenuAction, MenuBar, ParamChange};
@@ -349,6 +350,7 @@ pub struct ParamLocks {
     pub jewel_shading:  bool,
     pub jewel_halos:    bool,
     pub ghost:          bool,
+    pub beat_flash:     bool,
     // Geometry
     pub painter_kind: bool,
     pub current_shape: bool,
@@ -793,6 +795,8 @@ struct Preset {
     skin_source: jewel::SkinSource,
     #[serde(default)]
     ghost: ghost::GhostParams,
+    #[serde(default)]
+    beat_flash: beat_flash::BeatFlashParams,
     current_shape: String,
     fold_count: f32,
     zoom: f32,
@@ -1063,6 +1067,7 @@ impl Preset {
             jewel: jewel::JewelSkinParams::default(),
             skin_source: jewel::SkinSource::Image,
             ghost: ghost::GhostParams::default(),
+            beat_flash: beat_flash::BeatFlashParams::default(),
             current_shape: params.current_shape.name().to_string(),
             fold_count: params.fold_count,
             zoom: params.zoom,
@@ -1871,6 +1876,7 @@ fn save_preset(gpu: &GpuState) -> Result<(), String> {
     preset.jewel = gpu.jewel_params;
     preset.skin_source = gpu.skin_source;
     preset.ghost = gpu.ghost_params;
+    preset.beat_flash = gpu.beat_flash_params;
     let json = serde_json::to_string_pretty(&preset)
         .map_err(|e| format!("Serialize: {}", e))?;
     std::fs::write(&path, json).map_err(|e| format!("Write: {}", e))?;
@@ -1903,6 +1909,7 @@ fn load_preset(gpu: &mut GpuState) -> Result<(), String> {
     // The preset's own painter_kind wins; only the skin source is restored.
     gpu.skin_source = preset.skin_source;
     gpu.ghost_params = preset.ghost;
+    gpu.beat_flash_params = preset.beat_flash;
     log::info!("Preset loaded from {}", path.display());
     Ok(())
 }
@@ -2368,6 +2375,11 @@ struct GpuState {
     distortion_stash: Option<[bool; 5]>,
     /// ABSTRAKT_RECORD_SECS test hook: stop the F12 recording after this long.
     auto_record_secs: Option<f32>,
+    pub beat_flash_params: beat_flash::BeatFlashParams,
+    beat_clock: beat_flash::BeatClock,
+    /// Export-only tempo/PLL (live uses file_tempo_tracker / mic tracker):
+    /// fed from the offline analyser so flashes stay deterministic per frame.
+    export_tempo: Option<(audio::TempoTracker, audio::BandFlux)>,
     pub skin_source_image: Option<image::DynamicImage>,
     pub crop_y_offset: f32,
     pub loaded_audio: Option<Arc<LoadedAudio>>,
@@ -4263,6 +4275,9 @@ impl GpuState {
             ghost_params: ghost::GhostParams::default(),
             distortion_stash: None,
             auto_record_secs: None,
+            beat_flash_params: beat_flash::BeatFlashParams::default(),
+            beat_clock: beat_flash::BeatClock::default(),
+            export_tempo: None,
             skin_source_image: None,
             crop_y_offset: 0.5,
             loaded_audio: None,
@@ -4686,6 +4701,7 @@ impl GpuState {
             m.jewel_params = self.jewel_params;
             m.jewel_active = self.skin_source == jewel::SkinSource::Jewel;
             m.ghost_params = self.ghost_params;
+            m.beat_flash_params = self.beat_flash_params;
             m.distortion_stashed = self.distortion_stash.is_some();
         }
         if self.export_state.is_some() {
@@ -5808,7 +5824,16 @@ impl GpuState {
         // Pass 5.5: Explosions burst overlay (additive on top of swapchain),
         // with the spark ghost composited UNDER it and optional 2.5D re-light.
         if self.params.explosion_enabled {
-            let frames = self.explosion_system.collect_chunks();
+            let mut frames = self.explosion_system.collect_chunks();
+            // Beat flash (field borrows only — pass5_source_view borrows self).
+            let phase = self.live_beat_phase();
+            let fp = self.beat_flash_params;
+            self.beat_clock.step(phase, dt, fp.sync);
+            for f in frames.iter_mut() {
+                f.flash = beat_flash::spark_flash(&fp, &self.beat_clock, f.id, f.uv[0]);
+            }
+            let echo = if self.ghost_params.enabled { fp.ghost_echo } else { 0.0 };
+            self.explosion_overlay.set_flash(&self.queue, 1.0, echo, fp.white_core);
             let aspect = self.size.width as f32 / self.size.height as f32;
             let n = if frames.is_empty() { 0 } else {
                 let verts = explosion_overlay::make_chunk_quads(&frames, aspect);
@@ -6496,6 +6521,8 @@ impl GpuState {
         // Ghost trails start empty so every export is reproducible.
         self.spark_ghost.reset();
         self.light_rig_angle = 0.0;
+        self.beat_clock.reset();
+        self.export_tempo = None;
         // Dedicated export-sized overlay texture — separate from the live explosion_overlay so
         // the live texture is never resized during export.
         {
@@ -8081,9 +8108,26 @@ impl GpuState {
         // Renders into export_explosion_tex (created at export start, sized to off_w×off_h).
         // The live explosion_overlay texture is never resized for export.
         let use_explosion_overlay = if self.params.explosion_enabled {
-            let frames = self.export_explosion.as_ref()
+            let mut frames = self.export_explosion.as_ref()
                 .map(|s| s.collect_chunks())
                 .unwrap_or_default();
+            // Export PLL: same TempoTracker the live File mode uses, fed from
+            // the offline analyser at exactly 1/fps per output frame.
+            let phase = {
+                let (eb, bd) = self.export_state.as_ref()
+                    .map(|e| (e.export_bands_smoothed, e.offline_analyzer.beat_decay))
+                    .unwrap_or(([0.0; 8], 0.0));
+                let (tracker, flux) = self.export_tempo.get_or_insert_with(|| {
+                    (audio::TempoTracker::new(1.0 / fps as f32), audio::BandFlux::new())
+                });
+                tracker.process_chunk(flux.compute(&eb));
+                if bd > 0.85 { tracker.on_broadband_onset(); }
+                match tracker.bpm() {
+                    Some(bpm) if bpm > 0.0 && tracker.confidence() > 1.0 => Some(tracker.phase()),
+                    _ => None,
+                }
+            };
+            self.apply_beat_flash(&mut frames, phase, 1.0 / fps as f32);
             let exp_aspect = off_w as f32 / off_h as f32;
             let n = if frames.is_empty() { 0 } else {
                 let verts = explosion_overlay::make_chunk_quads(&frames, exp_aspect);
@@ -8350,7 +8394,7 @@ impl GpuState {
         let mut rng = rand::thread_rng();
         let has_image = self.skin_source_image.is_some();
         randomize_scene(&mut self.params, &mut self.jewel_params, &mut self.ghost_params,
-                        &mut self.skin_source, has_image, &mut rng);
+                        &mut self.beat_flash_params, &mut self.skin_source, has_image, &mut rng);
     }
 
     fn build_panel_resources(&self, n: usize) -> Vec<PanelExportResources> {
@@ -8472,6 +8516,27 @@ impl GpuState {
     /// sparks): orbits slowly so highlights roll across every surface.
     fn advance_light_rig(&mut self, dt: f32) {
         self.light_rig_angle = (self.light_rig_angle - 0.25 * dt).rem_euclid(std::f32::consts::TAU);
+    }
+
+    /// Step the beat clock and stamp each spark with its flash amount.
+    /// `phase` = PLL beat phase when tempo is confidently locked.
+    fn apply_beat_flash(&mut self, frames: &mut [explosions::ChunkFrame], phase: Option<f32>, dt: f32) {
+        let p = self.beat_flash_params;
+        self.beat_clock.step(phase, dt, p.sync);
+        for f in frames.iter_mut() {
+            f.flash = beat_flash::spark_flash(&p, &self.beat_clock, f.id, f.uv[0]);
+        }
+        let echo = if self.ghost_params.enabled { p.ghost_echo } else { 0.0 };
+        self.explosion_overlay.set_flash(&self.queue, 1.0, echo, p.white_core);
+    }
+
+    /// Live PLL phase, only when the tempo tracker is confidently locked
+    /// (no music → None → no flash).
+    fn live_beat_phase(&self) -> Option<f32> {
+        match self.shader_bpm {
+            Some(bpm) if bpm > 0.0 && self.shader_bpm_confidence > 1.0 => Some(self.shader_beat_phase),
+            _ => None,
+        }
     }
 
     /// Resolved detail-shading block (Part B), honouring "Match skin".
@@ -8673,6 +8738,7 @@ fn randomize_scene(
     params: &mut VisualParams,
     jewel: &mut jewel::JewelSkinParams,
     ghost: &mut ghost::GhostParams,
+    flash: &mut beat_flash::BeatFlashParams,
     skin_source: &mut jewel::SkinSource,
     has_image_skin: bool,
     rng: &mut impl rand::Rng,
@@ -8694,6 +8760,7 @@ fn randomize_scene(
         halos:   l.jewel_halos,
     });
     if !l.ghost { ghost.randomize(rng); }
+    if !l.beat_flash { flash.randomize(rng); }
 }
 
 /// Set every lock on or off ("Lock all / Unlock all").
@@ -10081,6 +10148,7 @@ impl ApplicationHandler for App {
                         ParamChange::PainterKind(v)          => gpu.params.painter_kind = v,
                         ParamChange::Jewel(p)                => gpu.jewel_params = p,
                         ParamChange::Ghost(p)                => gpu.ghost_params = p,
+                        ParamChange::BeatFlash(p)            => gpu.beat_flash_params = p,
                         ParamChange::SetAllLocks(on)         => set_all_locks(&mut gpu.params.locks, on),
                         ParamChange::SkinCropOffset(v) => {
                             gpu.crop_y_offset = v;
@@ -10142,6 +10210,7 @@ impl ApplicationHandler for App {
                                 LockTarget::JewelShading => gpu.params.locks.jewel_shading = !gpu.params.locks.jewel_shading,
                                 LockTarget::JewelHalos   => gpu.params.locks.jewel_halos   = !gpu.params.locks.jewel_halos,
                                 LockTarget::Ghost        => gpu.params.locks.ghost         = !gpu.params.locks.ghost,
+                                LockTarget::BeatFlash    => gpu.params.locks.beat_flash    = !gpu.params.locks.beat_flash,
                                 LockTarget::CurrentShape       => gpu.params.locks.current_shape       = !gpu.params.locks.current_shape,
                                 LockTarget::FoldCount          => gpu.params.locks.fold_count          = !gpu.params.locks.fold_count,
                                 LockTarget::Zoom               => gpu.params.locks.zoom               = !gpu.params.locks.zoom,
@@ -10486,7 +10555,7 @@ mod tests {
         assert!(p.locks.skin_source, "skin source is locked by default");
         for i in 0..50 {
             let before = j;
-            randomize_scene(&mut p, &mut j, &mut g, &mut src, true, &mut rng);
+            randomize_scene(&mut p, &mut j, &mut g, &mut beat_flash::BeatFlashParams::default(), &mut src, true, &mut rng);
             assert_eq!(src, jewel::SkinSource::Jewel, "iteration {i}");
             assert_eq!(p.painter_kind, PainterKind::Skin, "iteration {i}");
             assert_ne!(j, before, "look must change on iteration {i}");
@@ -10503,7 +10572,7 @@ mod tests {
         j.palette = 3;
         let mut seeds = std::collections::HashSet::new();
         for _ in 0..50 {
-            randomize_scene(&mut p, &mut j, &mut g, &mut src, true, &mut rng);
+            randomize_scene(&mut p, &mut j, &mut g, &mut beat_flash::BeatFlashParams::default(), &mut src, true, &mut rng);
             assert_eq!(j.palette, 3);
             seeds.insert(j.seed);
         }
@@ -10518,7 +10587,7 @@ mod tests {
         p.locks.skin_source = false;
         let mut left_jewel = false;
         for _ in 0..50 {
-            randomize_scene(&mut p, &mut j, &mut g, &mut src, true, &mut rng);
+            randomize_scene(&mut p, &mut j, &mut g, &mut beat_flash::BeatFlashParams::default(), &mut src, true, &mut rng);
             if p.painter_kind != PainterKind::Skin || src != jewel::SkinSource::Jewel {
                 left_jewel = true;
             }

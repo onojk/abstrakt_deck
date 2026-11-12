@@ -18,7 +18,17 @@ pub struct ChunkVert {
     pub pos:   [f32; 2],  // clip-space NDC (-1..1 each axis)
     pub uv:    [f32; 2],  // scene texture UV (0..1 each axis)
     pub alpha: f32,
-    pub _pad:  f32,       // pad to 24-byte stride
+    /// Beat-flash amount (0 = drawn exactly as before). Fills the old pad slot.
+    pub flash: f32,
+}
+
+/// Group 1 of the overlay pipeline: how strongly vertex flash is applied.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashUniforms {
+    scale:      f32,
+    white_core: f32,
+    _p0: f32, _p1: f32,
 }
 
 /// Maximum number of vertices we'll ever upload in one frame.
@@ -32,6 +42,10 @@ pub struct ExplosionOverlay {
     pub scene_bgl:  wgpu::BindGroupLayout,
     pub sampler:    wgpu::Sampler,
     pub vert_buf:   wgpu::Buffer,
+    flash_crisp_buf: wgpu::Buffer,
+    flash_ghost_buf: wgpu::Buffer,
+    flash_crisp_bg:  wgpu::BindGroup,
+    flash_ghost_bg:  wgpu::BindGroup,
     width:  u32,
     height: u32,
 }
@@ -64,7 +78,7 @@ pub fn make_chunk_quads(frames: &[ChunkFrame], aspect: f32) -> Vec<ChunkVert> {
                 pos:   [su * 2.0 - 1.0, -(sv * 2.0 - 1.0)],
                 uv:    [su.clamp(0.0, 1.0), sv.clamp(0.0, 1.0)],
                 alpha: f.alpha,
-                _pad:  0.0,
+                flash: f.flash,
             }
         };
 
@@ -135,9 +149,39 @@ impl ExplosionOverlay {
             ),
         });
 
+        let flash_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ExplosionOverlay flash BGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let mk_flash = |label: &str| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<FlashUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &flash_bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+            });
+            (buf, bg)
+        };
+        let (flash_crisp_buf, flash_crisp_bg) = mk_flash("ExplosionOverlay flash (crisp)");
+        let (flash_ghost_buf, flash_ghost_bg) = mk_flash("ExplosionOverlay flash (ghost)");
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label:                Some("ExplosionOverlay pipeline layout"),
-            bind_group_layouts:   &[&scene_bgl],
+            bind_group_layouts:   &[&scene_bgl, &flash_bgl],
             push_constant_ranges: &[],
         });
 
@@ -154,6 +198,7 @@ impl ExplosionOverlay {
                         wgpu::VertexAttribute { shader_location: 0, format: wgpu::VertexFormat::Float32x2, offset:  0 },
                         wgpu::VertexAttribute { shader_location: 1, format: wgpu::VertexFormat::Float32x2, offset:  8 },
                         wgpu::VertexAttribute { shader_location: 2, format: wgpu::VertexFormat::Float32,   offset: 16 },
+                        wgpu::VertexAttribute { shader_location: 3, format: wgpu::VertexFormat::Float32,   offset: 20 },
                     ],
                 }],
                 compilation_options: Default::default(),
@@ -186,7 +231,9 @@ impl ExplosionOverlay {
             cache:        None,
         });
 
-        Self { texture, view, pipeline, scene_bgl, sampler, vert_buf, width, height }
+        // Buffers start zeroed → flash scale 0 until set_flash() is called.
+        Self { texture, view, pipeline, scene_bgl, sampler, vert_buf,
+               flash_crisp_buf, flash_ghost_buf, flash_crisp_bg, flash_ghost_bg, width, height }
     }
 
     fn make_texture(
@@ -240,10 +287,29 @@ impl ExplosionOverlay {
         })
     }
 
+    /// Beat-flash scales for this frame: crisp sparks at `crisp`, the ghost's
+    /// copy at `ghost` (its faint echo).
+    pub fn set_flash(&self, queue: &wgpu::Queue, crisp: f32, ghost: f32, white_core: bool) {
+        let core = if white_core { 1.0 } else { 0.0 };
+        queue.write_buffer(&self.flash_crisp_buf, 0, bytemuck::bytes_of(&FlashUniforms { scale: crisp, white_core: core, _p0: 0.0, _p1: 0.0 }));
+        queue.write_buffer(&self.flash_ghost_buf, 0, bytemuck::bytes_of(&FlashUniforms { scale: ghost, white_core: 0.0, _p0: 0.0, _p1: 0.0 }));
+    }
+
     /// Draw all uploaded verts. Call between begin_render_pass and end.
     pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bg: &'a wgpu::BindGroup, n_verts: u32) {
+        self.draw(pass, bg, n_verts, &self.flash_crisp_bg);
+    }
+
+    /// Same draw for the ghost's copy of the spark layer (faint flash echo).
+    pub fn render_ghost<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bg: &'a wgpu::BindGroup, n_verts: u32) {
+        self.draw(pass, bg, n_verts, &self.flash_ghost_bg);
+    }
+
+    fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bg: &'a wgpu::BindGroup, n_verts: u32,
+                flash_bg: &'a wgpu::BindGroup) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bg, &[]);
+        pass.set_bind_group(1, flash_bg, &[]);
         pass.set_vertex_buffer(0, self.vert_buf.slice(..));
         pass.draw(0..n_verts, 0..1);
     }
