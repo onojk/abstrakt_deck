@@ -444,7 +444,6 @@ pub struct JewelStream {
     // Motion integrators (CPU-side so speed changes are always continuous).
     roll_phase:    f64,
     slither_phase: f64,
-    light_angle:   f64,
     vortex_kick:   f32,
     irid_kick:     f32,
     roll_flip:     f32,
@@ -517,7 +516,7 @@ impl JewelStream {
             ring_tex, ring_view, sample_bg,
             slice_buf, slice_bg, blit_buf, blit_bg,
             head: 0, row_accum: 0.0, abs_row: 0, filled: false,
-            roll_phase: 0.0, slither_phase: 0.0, light_angle: 0.0,
+            roll_phase: 0.0, slither_phase: 0.0,
             vortex_kick: 0.0, irid_kick: 0.0, roll_flip: 1.0, onset_cooldown: 0.0,
             seed_current: params.seed,
             morph: None,
@@ -603,6 +602,7 @@ impl JewelStream {
 
     /// Advance by `dt` seconds and encode the slice pass that writes the new
     /// rows. Deterministic in `dt`: export calls it with `1/fps`.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         queue: &wgpu::Queue,
@@ -611,6 +611,7 @@ impl JewelStream {
         params: &JewelSkinParams,
         audio: &JewelAudio,
         dt: f32,
+        light_angle: f32,
     ) {
         let dt = dt.max(0.0) as f64;
         let amt = params.audio_amount.max(0.0);
@@ -650,7 +651,6 @@ impl JewelStream {
 
         // Integrate motion phases in seconds (continuous under speed changes).
         self.roll_phase    += dt * params.roll_speed as f64 * (1.0 + 1.2 * bass as f64) * self.roll_flip as f64;
-        self.light_angle   -= dt * 0.25;
         self.slither_phase = match audio.beat_phase {
             // PLL-locked: one wiggle per beat.
             Some(p) if amt > 0.0 => p as f64,
@@ -721,7 +721,7 @@ impl JewelStream {
                 churn:         params.churn * (1.0 + 0.8 * bass),
                 taper:         params.taper,
                 vortex_kick:   self.vortex_kick,
-                light_angle:   self.light_angle.rem_euclid(std::f64::consts::TAU) as f32,
+                light_angle,
                 irid_kick:     self.irid_kick,
                 halo_on:       if params.halo_on { 1.0 } else { 0.0 },
                 halo_size_min: params.halo_size_min.max(0.0),

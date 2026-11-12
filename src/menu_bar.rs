@@ -118,6 +118,8 @@ pub enum MenuAction {
     UseJewelSkin,
     /// Switch the Skin painter back to the loaded image skin.
     UseImageSkin,
+    /// Toggle: stash + disable every distortion tool, or restore the stash.
+    DistortionAllOff,
     /// Rebuild the live lyric corpus from this text (empty → DEFAULT_CORPUS).
     ApplyLyrics(String),
 }
@@ -125,6 +127,7 @@ pub enum MenuAction {
 #[derive(Debug)]
 pub enum ParamChange {
     Jewel(crate::jewel::JewelSkinParams),
+    Ghost(crate::ghost::GhostParams),
     FoldCount(f32),
     Zoom(f32),
     RotationSpeedScale(f32),
@@ -260,6 +263,10 @@ pub struct MenuBar {
     /// UI mirror of GpuState::jewel_params (main pushes it back on preset load).
     pub jewel_params: crate::jewel::JewelSkinParams,
     pub jewel_active: bool,
+    /// True while 'Distortion: all off' holds a stash to restore.
+    pub distortion_stashed: bool,
+    /// UI mirror of GpuState::ghost_params.
+    pub ghost_params: crate::ghost::GhostParams,
     pub player_info: Option<PlayerInfo>,
     pub export_progress: Option<ExportProgress>,
     /// Editable lyric text in the Lyrics box — not applied until the user clicks Apply.
@@ -297,6 +304,8 @@ impl MenuBar {
             qbist_detail: 0.5,
             jewel_params: crate::jewel::JewelSkinParams::default(),
             jewel_active: false,
+            distortion_stashed: false,
+            ghost_params: crate::ghost::GhostParams::default(),
             player_info: None,
             export_progress: None,
             // Seed the box with the same source the live corpus uses at startup,
@@ -406,6 +415,8 @@ impl MenuBar {
         let mut current_qbist_detail = self.qbist_detail;
         let mut jewel_p = self.jewel_params;
         let jewel_active = self.jewel_active;
+        let distortion_stashed = self.distortion_stashed;
+        let mut ghost_p = self.ghost_params;
         // Lyric box state moved out for the egui closure; written back below.
         let mut lyric_buf    = std::mem::take(&mut self.lyric_input_buffer);
         let mut lyric_status = std::mem::take(&mut self.lyric_status);
@@ -499,6 +510,13 @@ impl MenuBar {
                     .min_width(200.0)
                     .show(ctx, |ui| {
                         ui.heading("Visualizer");
+                        let label = if distortion_stashed { "Distortion: restore" } else { "Distortion: all off" };
+                        if ui.button(label)
+                            .on_hover_text("One click to the clean look: turns off Effects distortion, Distortion Plus, Micro Swirl, Blackhole and the spark ghost. Click again to restore.")
+                            .clicked()
+                        {
+                            frame_actions.push(MenuAction::DistortionAllOff);
+                        }
                         ui.separator();
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             Self::bundles_section(ui, last_bundle, &mut frame_changes);
@@ -530,6 +548,8 @@ impl MenuBar {
                             ui.separator();
                             Self::jewel_section(ui, &mut jewel_p, jewel_active,
                                 &mut frame_changes, &mut frame_actions);
+                            ui.separator();
+                            Self::ghost_section(ui, &mut ghost_p, &mut frame_changes);
                             ui.separator();
                             Self::audio_player_section(
                                 ui,
@@ -573,6 +593,7 @@ impl MenuBar {
         self.current_crop_y_offset = current_crop;
         self.qbist_detail = current_qbist_detail;
         self.jewel_params = jewel_p;
+        self.ghost_params = ghost_p;
         self.lyric_input_buffer = lyric_buf;
         self.lyric_status = lyric_status;
         self.pending_actions.append(&mut frame_actions);
@@ -2741,6 +2762,56 @@ impl MenuBar {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn shade_block(ui: &mut egui::Ui, s: &mut crate::ghost::ShadeParams) {
+        ui.add(egui::Slider::new(&mut s.three_d, 0.0..=2.0).text("3D amount (macro)"));
+        ui.add(egui::Slider::new(&mut s.depth, 0.0..=3.0).text("Depth"));
+        ui.add(egui::Slider::new(&mut s.light, 0.0..=2.0).text("Light"));
+        ui.add(egui::Slider::new(&mut s.ambient, 0.0..=1.0).text("Ambient"));
+        ui.add(egui::Slider::new(&mut s.specular, 0.0..=3.0).text("Specular"));
+        ui.add(egui::Slider::new(&mut s.gloss, 0.0..=1.0).text("Gloss"));
+        ui.add(egui::Slider::new(&mut s.reflection, 0.0..=2.0).text("Reflection"));
+        ui.add(egui::Slider::new(&mut s.ao, 0.0..=2.0).text("AO / cavity"));
+        ui.add(egui::Slider::new(&mut s.shade_contrast, 0.0..=2.0).text("Shade contrast"));
+    }
+
+    fn ghost_section(
+        ui: &mut egui::Ui,
+        p: &mut crate::ghost::GhostParams,
+        changes: &mut Vec<ParamChange>,
+    ) {
+        use crate::ghost::GhostFollows;
+        ui.collapsing("Spark Ghost & Detail Shading", |ui| {
+            let before = *p;
+            ui.label(egui::RichText::new("Applies to Explosions sparks").small().weak());
+            ui.checkbox(&mut p.enabled, "Ghost (spaghettification) on");
+            ui.add(egui::Slider::new(&mut p.opacity, 0.0..=1.0).text("Opacity"));
+            ui.horizontal(|ui| { ui.label("Tint"); ui.color_edit_button_rgb(&mut p.tint); });
+            ui.add(egui::Slider::new(&mut p.stretch, 0.0..=2.0).text("Stretch strength"));
+            ui.add(egui::Slider::new(&mut p.decay, 0.5..=0.97).text("Trail length (decay)"));
+            ui.add(egui::Slider::new(&mut p.blur, 0.0..=2.0).text("Stretch-axis blur"));
+            egui::ComboBox::from_label("Follows")
+                .selected_text(p.follows.name())
+                .show_ui(ui, |ui| {
+                    for f in GhostFollows::ALL { ui.selectable_value(&mut p.follows, f, f.name()); }
+                });
+            ui.checkbox(&mut p.snap_on_onset, "Snap on big onset");
+            ui.add(egui::Slider::new(&mut p.audio_amount, 0.0..=2.0).text("Audio amount"));
+            ui.label(egui::RichText::new("2.5D detail shading").strong());
+            ui.checkbox(&mut p.crisp_shade, "Shade crisp sparks");
+            ui.checkbox(&mut p.ghost_shade, "Shade ghost");
+            ui.checkbox(&mut p.match_skin, "Match skin (use Jewel Skin shading values)");
+            ui.add(egui::Slider::new(&mut p.shade.bevel, 0.5..=6.0).text("Bevel width"));
+            ui.add(egui::Slider::new(&mut p.shade.plateau, 0.1..=1.0).text("Plateau (1 = dome)"));
+            ui.add_enabled_ui(!p.match_skin, |ui| Self::shade_block(ui, &mut p.shade));
+            if ui.button("Reset ghost defaults").clicked() {
+                *p = crate::ghost::GhostParams::default();
+            }
+            if *p != before {
+                changes.push(ParamChange::Ghost(*p));
+            }
+        });
+    }
+
     fn jewel_section(
         ui: &mut egui::Ui,
         p: &mut crate::jewel::JewelSkinParams,

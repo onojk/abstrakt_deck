@@ -29,6 +29,7 @@ mod degenerate_detector;
 mod blocklist;
 mod text;
 mod jewel;
+mod ghost;
 use audio::{AudioCapture, AudioEvent};
 use help_overlay::HelpOverlay;
 use menu_bar::{ExportProgress, MenuAction, MenuBar, ParamChange};
@@ -775,6 +776,8 @@ struct Preset {
     jewel: jewel::JewelSkinParams,
     #[serde(default)]
     skin_source: jewel::SkinSource,
+    #[serde(default)]
+    ghost: ghost::GhostParams,
     current_shape: String,
     fold_count: f32,
     zoom: f32,
@@ -1044,6 +1047,7 @@ impl Preset {
         Self {
             jewel: jewel::JewelSkinParams::default(),
             skin_source: jewel::SkinSource::Image,
+            ghost: ghost::GhostParams::default(),
             current_shape: params.current_shape.name().to_string(),
             fold_count: params.fold_count,
             zoom: params.zoom,
@@ -1851,6 +1855,7 @@ fn save_preset(gpu: &GpuState) -> Result<(), String> {
     let mut preset = Preset::from_params(&gpu.params);
     preset.jewel = gpu.jewel_params;
     preset.skin_source = gpu.skin_source;
+    preset.ghost = gpu.ghost_params;
     let json = serde_json::to_string_pretty(&preset)
         .map_err(|e| format!("Serialize: {}", e))?;
     std::fs::write(&path, json).map_err(|e| format!("Write: {}", e))?;
@@ -1882,6 +1887,7 @@ fn load_preset(gpu: &mut GpuState) -> Result<(), String> {
     gpu.jewel_params = preset.jewel;
     // The preset's own painter_kind wins; only the skin source is restored.
     gpu.skin_source = preset.skin_source;
+    gpu.ghost_params = preset.ghost;
     log::info!("Preset loaded from {}", path.display());
     Ok(())
 }
@@ -2339,6 +2345,12 @@ struct GpuState {
     pub jewel_params: jewel::JewelSkinParams,
     jewel_prev_beat: f32,
     jewel_debug_ticks: u32,
+    /// Shared key-light angle (radians) — see advance_light_rig.
+    light_rig_angle: f32,
+    spark_ghost: ghost::SparkGhost,
+    pub ghost_params: ghost::GhostParams,
+    /// Saved (sine, Distortion Plus, Micro Swirl, Blackhole, ghost) while 'all off'.
+    distortion_stash: Option<[bool; 5]>,
     pub skin_source_image: Option<image::DynamicImage>,
     pub crop_y_offset: f32,
     pub loaded_audio: Option<Arc<LoadedAudio>>,
@@ -3394,6 +3406,7 @@ impl GpuState {
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None, cache: None,
             });
+        let spark_ghost = ghost::SparkGhost::new(&device, config.format);
         let jewel_pipes = jewel::JewelPipelines::new(
             &device, &skin_bgl, &applied_harmony_bgl, PAINTER_FORMAT,
         );
@@ -4228,6 +4241,10 @@ impl GpuState {
             jewel_params: jewel::JewelSkinParams::default(),
             jewel_prev_beat: 0.0,
             jewel_debug_ticks: 0,
+            light_rig_angle: 0.0,
+            spark_ghost,
+            ghost_params: ghost::GhostParams::default(),
+            distortion_stash: None,
             skin_source_image: None,
             crop_y_offset: 0.5,
             loaded_audio: None,
@@ -4650,6 +4667,8 @@ impl GpuState {
         if let Some((m, _)) = menu.as_mut() {
             m.jewel_params = self.jewel_params;
             m.jewel_active = self.skin_source == jewel::SkinSource::Jewel;
+            m.ghost_params = self.ghost_params;
+            m.distortion_stashed = self.distortion_stash.is_some();
         }
         if self.export_state.is_some() {
             let phase = self.export_state.as_ref().unwrap().phase;
@@ -4858,6 +4877,7 @@ impl GpuState {
         // Previously hardcoded to 1/60; now frame-rate-accurate.
         let dt = self.last_frame_time.elapsed().as_secs_f32().clamp(0.001, 0.1);
         self.last_frame_time = Instant::now();
+        self.advance_light_rig(dt);
 
         let stiffness = 30.0_f32;
         let damping = 8.0_f32;
@@ -5767,17 +5787,50 @@ impl GpuState {
             self.blackhole_was_enabled = false;
         }
 
-        // Pass 5.5: Explosions burst overlay (additive on top of swapchain).
+        // Pass 5.5: Explosions burst overlay (additive on top of swapchain),
+        // with the spark ghost composited UNDER it and optional 2.5D re-light.
         if self.params.explosion_enabled {
             let frames = self.explosion_system.collect_chunks();
-            if !frames.is_empty() {
-                let aspect = self.size.width as f32 / self.size.height as f32;
+            let aspect = self.size.width as f32 / self.size.height as f32;
+            let n = if frames.is_empty() { 0 } else {
                 let verts = explosion_overlay::make_chunk_quads(&frames, aspect);
-                let n = self.explosion_overlay.upload_verts(&self.queue, &verts);
-                if n > 0 {
-                    let scene_bg = self.explosion_overlay.make_scene_bind_group(
-                        &self.device, pass5_source_view,
-                    );
+                self.explosion_overlay.upload_verts(&self.queue, &verts)
+            } as u32;
+            let gp = self.ghost_params;
+            let shade = self.detail_shade();
+            let light = self.light_rig_angle;
+            let ghost_on = self.spark_ghost.wants_frame(n, &gp);
+            let crisp_on = n > 0 && gp.crisp_shade;
+            if ghost_on || crisp_on {
+                self.spark_ghost.ensure_size(&self.device, self.size.width, self.size.height);
+                let b = self.bands_smoothed;
+                let frame = ghost::GhostFrame {
+                    scene_view: pass5_source_view,
+                    n_verts: n,
+                    dp: self.params.distortion_plus_enabled.then_some(ghost::DpRef {
+                        pipeline: &self.distortion_plus_pipeline,
+                        bgl:      &self.distortion_plus_bgl,
+                        uniforms: &self.distortion_plus_uniforms_buffer,
+                    }),
+                    ms: self.params.micro_swirl_enabled.then_some(&self.micro_swirl),
+                    ms_density: self.params.micro_swirl_density,
+                    blackhole: self.params.blackhole_enabled.then_some(self.blackhole_wander_pos),
+                    bass: 0.5 * (b[0] + b[1]),
+                    beat: self.resolve_route(self.params.audio_route_painter),
+                    dt,
+                };
+                self.spark_ghost.update(&self.device, &self.queue, &mut encoder,
+                                        &self.explosion_overlay, &frame, &gp);
+                if ghost_on {
+                    self.spark_ghost.composite(&self.device, &self.queue, &mut encoder,
+                                               &screen_view, &gp, &shade, light);
+                }
+            }
+            if n > 0 {
+                let scene_bg = self.explosion_overlay.make_scene_bind_group(
+                    &self.device, pass5_source_view,
+                );
+                {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("Explosion overlay pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5792,7 +5845,11 @@ impl GpuState {
                         occlusion_query_set: None,
                         timestamp_writes: None,
                     });
-                    self.explosion_overlay.render(&mut pass, &scene_bg, n as u32);
+                    self.explosion_overlay.render(&mut pass, &scene_bg, n);
+                }
+                if crisp_on {
+                    self.spark_ghost.crisp_shade(&self.device, &self.queue, &mut encoder,
+                                                 &screen_view, &shade, light);
                 }
             }
         }
@@ -6411,6 +6468,9 @@ impl GpuState {
             self.params.explosion_interval_max,
         );
         self.export_explosion = Some(exp_expl);
+        // Ghost trails start empty so every export is reproducible.
+        self.spark_ghost.reset();
+        self.light_rig_angle = 0.0;
         // Dedicated export-sized overlay texture — separate from the live explosion_overlay so
         // the live texture is never resized during export.
         {
@@ -6577,6 +6637,7 @@ impl GpuState {
 
         // Spring-damping shake physics, stepped by 1/fps
         let dt = 1.0 / fps as f32;
+        self.advance_light_rig(dt);
         let force = -30.0 * self.shake_offset - 8.0 * self.shake_velocity;
         self.shake_velocity += force * dt;
         self.shake_offset   += self.shake_velocity * dt;
@@ -7998,11 +8059,14 @@ impl GpuState {
             let frames = self.export_explosion.as_ref()
                 .map(|s| s.collect_chunks())
                 .unwrap_or_default();
-            if !frames.is_empty() {
-                let exp_aspect = off_w as f32 / off_h as f32;
+            let exp_aspect = off_w as f32 / off_h as f32;
+            let n = if frames.is_empty() { 0 } else {
                 let verts = explosion_overlay::make_chunk_quads(&frames, exp_aspect);
-                let n = self.explosion_overlay.upload_verts(&self.queue, &verts);
-                if n > 0 {
+                self.explosion_overlay.upload_verts(&self.queue, &verts)
+            } as u32;
+            let gp = self.ghost_params;
+            let ghost_on = self.spark_ghost.wants_frame(n, &gp);
+            if n > 0 || ghost_on {
                     if let Some((ref exp_tex, _)) = self.export_explosion_tex {
                         // Owned view — Arc-backed, no lifetime tie to export_explosion_tex borrow.
                         let exp_dst_view = exp_tex
@@ -8052,8 +8116,40 @@ impl GpuState {
                             pass.draw(0..3, 0..1);
                         }
 
+                        // Step 1b: spark ghost, stepped by exactly 1/fps, UNDER the sparks.
+                        let shade = self.detail_shade();
+                        let light = self.light_rig_angle;
+                        let crisp_on = n > 0 && gp.crisp_shade;
+                        if ghost_on || crisp_on {
+                            self.spark_ghost.ensure_size(&self.device, off_w, off_h);
+                            let (eb, bd) = self.export_state.as_ref()
+                                .map(|e| (e.export_bands_smoothed, e.offline_analyzer.beat_decay))
+                                .unwrap_or(([0.0; 8], 0.0));
+                            let frame = ghost::GhostFrame {
+                                scene_view: &base_view,
+                                n_verts: n,
+                                dp: self.params.distortion_plus_enabled.then_some(ghost::DpRef {
+                                    pipeline: &self.distortion_plus_pipeline,
+                                    bgl:      &self.distortion_plus_bgl,
+                                    uniforms: &self.distortion_plus_uniforms_buffer,
+                                }),
+                                ms: self.params.micro_swirl_enabled.then_some(&self.micro_swirl),
+                                ms_density: self.params.micro_swirl_density,
+                                blackhole: self.params.blackhole_enabled.then_some(self.blackhole_wander_pos),
+                                bass: 0.5 * (eb[0] + eb[1]),
+                                beat: bd,
+                                dt: 1.0 / fps as f32,
+                            };
+                            self.spark_ghost.update(&self.device, &self.queue, &mut enc,
+                                                    &self.explosion_overlay, &frame, &gp);
+                            if ghost_on {
+                                self.spark_ghost.composite(&self.device, &self.queue, &mut enc,
+                                                           &exp_dst_view, &gp, &shade, light);
+                            }
+                        }
+
                         // Step 2: draw chunks additively into export_explosion_tex (Load/accumulate).
-                        {
+                        if n > 0 {
                             let scene_bg = self.explosion_overlay.make_scene_bind_group(
                                 &self.device, &base_view,
                             );
@@ -8069,12 +8165,15 @@ impl GpuState {
                                 depth_stencil_attachment: None,
                                 occlusion_query_set: None, timestamp_writes: None,
                             });
-                            self.explosion_overlay.render(&mut pass, &scene_bg, n as u32);
+                            self.explosion_overlay.render(&mut pass, &scene_bg, n);
+                        }
+                        if crisp_on {
+                            self.spark_ghost.crisp_shade(&self.device, &self.queue, &mut enc,
+                                                         &exp_dst_view, &shade, light);
                         }
 
                         true
                     } else { false }
-                } else { false }
             } else { false }
         } else { false };
 
@@ -8342,6 +8441,46 @@ impl GpuState {
         }
     }
 
+    /// One key light for the whole scene (jewel skin, spark ghost, crisp
+    /// sparks): orbits slowly so highlights roll across every surface.
+    fn advance_light_rig(&mut self, dt: f32) {
+        self.light_rig_angle = (self.light_rig_angle - 0.25 * dt).rem_euclid(std::f32::consts::TAU);
+    }
+
+    /// Resolved detail-shading block (Part B), honouring "Match skin".
+    fn detail_shade(&self) -> ghost::ShadeParams {
+        if self.ghost_params.match_skin {
+            ghost::ShadeParams::from_jewel(&self.jewel_params, &self.ghost_params.shade)
+        } else {
+            self.ghost_params.shade
+        }
+    }
+
+    /// "Distortion: all off" — one click to the clean look, click again to restore.
+    pub fn toggle_distortion_all_off(&mut self) {
+        let p = &mut self.params;
+        match self.distortion_stash.take() {
+            Some([sine, dp, ms, bh, gh]) => {
+                p.distortion_enabled = sine;
+                p.distortion_plus_enabled = dp;
+                p.micro_swirl_enabled = ms;
+                p.blackhole_enabled = bh;
+                self.ghost_params.enabled = gh;
+            }
+            None => {
+                self.distortion_stash = Some([
+                    p.distortion_enabled, p.distortion_plus_enabled, p.micro_swirl_enabled,
+                    p.blackhole_enabled, self.ghost_params.enabled,
+                ]);
+                p.distortion_enabled = false;
+                p.distortion_plus_enabled = false;
+                p.micro_swirl_enabled = false;
+                p.blackhole_enabled = false;
+                self.ghost_params.enabled = false;
+            }
+        }
+    }
+
     /// Switch the Skin painter to the procedural jewel source.
     pub fn use_jewel_skin(&mut self) {
         self.skin_source = jewel::SkinSource::Jewel;
@@ -8380,7 +8519,7 @@ impl GpuState {
             big_onset,
         };
         if let Some(js) = self.jewel_stream.as_mut() {
-            js.tick(&self.queue, encoder, &self.jewel_pipes, &p, &audio, dt);
+            js.tick(&self.queue, encoder, &self.jewel_pipes, &p, &audio, dt, self.light_rig_angle);
         }
         // Debug: ABSTRAKT_JEWEL_DUMP=<file.png> saves the ring once, ~4 s in.
         self.jewel_debug_ticks += 1;
@@ -8984,6 +9123,15 @@ impl ApplicationHandler for App {
         let menu_bar = MenuBar::new(&gpu.device, gpu.config.format, &window);
         let (off_w, off_h) = gpu.params.export_resolution.dimensions();
         gpu.offline_target = Some(OfflineTarget::new(&gpu.device, off_w, off_h, gpu.config.format));
+        // ABSTRAKT_EXPLOSIONS=1 starts with the explosion sparks on (testing).
+        if std::env::var_os("ABSTRAKT_EXPLOSIONS").is_some() {
+            gpu.params.explosion_enabled = true;
+        }
+        // ABSTRAKT_GHOST=0 disables the spark ghost + detail shading (A/B tests).
+        if std::env::var("ABSTRAKT_GHOST").as_deref() == Ok("0") {
+            gpu.ghost_params.enabled = false;
+            gpu.ghost_params.crisp_shade = false;
+        }
         // ABSTRAKT_SKIN=<image> starts on that image skin (testing / perf runs).
         if let Some(path) = std::env::var_os("ABSTRAKT_SKIN") {
             match decode_and_validate_skin(std::path::Path::new(&path)) {
@@ -9686,6 +9834,7 @@ impl ApplicationHandler for App {
                                 menu.jewel_params = gpu.jewel_params;
                             }
                         }
+                        MenuAction::DistortionAllOff => gpu.toggle_distortion_all_off(),
                         MenuAction::UseImageSkin => {
                             gpu.skin_source = jewel::SkinSource::Image;
                             if let Some(menu) = self.menu_bar.as_mut() { menu.jewel_active = false; }
@@ -9853,6 +10002,7 @@ impl ApplicationHandler for App {
                         ParamChange::FrameShape(v)           => gpu.params.frame_shape = v,
                         ParamChange::PainterKind(v)          => gpu.params.painter_kind = v,
                         ParamChange::Jewel(p)                => gpu.jewel_params = p,
+                        ParamChange::Ghost(p)                => gpu.ghost_params = p,
                         ParamChange::SkinCropOffset(v) => {
                             gpu.crop_y_offset = v;
                             let (tw, th) = painter_target_dims(&gpu.params);
