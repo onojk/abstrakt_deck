@@ -2366,6 +2366,8 @@ struct GpuState {
     pub ghost_params: ghost::GhostParams,
     /// Saved (sine, Distortion Plus, Micro Swirl, Blackhole, ghost) while 'all off'.
     distortion_stash: Option<[bool; 5]>,
+    /// ABSTRAKT_RECORD_SECS test hook: stop the F12 recording after this long.
+    auto_record_secs: Option<f32>,
     pub skin_source_image: Option<image::DynamicImage>,
     pub crop_y_offset: f32,
     pub loaded_audio: Option<Arc<LoadedAudio>>,
@@ -4260,6 +4262,7 @@ impl GpuState {
             spark_ghost,
             ghost_params: ghost::GhostParams::default(),
             distortion_stash: None,
+            auto_record_secs: None,
             skin_source_image: None,
             crop_y_offset: 0.5,
             loaded_audio: None,
@@ -5912,7 +5915,9 @@ impl GpuState {
         }
 
         // If recording: copy scene texture to readback buffer in the same encoder submit.
-        if self.recorder.is_some() {
+        // Paced to RECORD_FPS on the wall clock: skip frames that aren't due.
+        let rec_due = self.recorder.as_ref().map_or(0, |r| r.frames_due());
+        if rec_due > 0 {
             encoder.copy_texture_to_buffer(
                 wgpu::ImageCopyTexture {
                     texture: &self.scene_texture,
@@ -5940,7 +5945,7 @@ impl GpuState {
         self.queue.submit(std::iter::once(encoder.finish()));
 
         // Map readback buffer and feed frame to recorder.
-        if self.recorder.is_some() {
+        if rec_due > 0 {
             let frame_bytes = {
                 let buffer_slice = self.readback_buffer.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -5969,7 +5974,12 @@ impl GpuState {
                 }
             }
 
-            let result = self.recorder.as_mut().unwrap().submit_frame(&frame_bytes);
+            let rec = self.recorder.as_mut().unwrap();
+            let mut result = Ok(());
+            for _ in 0..rec_due {
+                result = rec.submit_frame(&frame_bytes);
+                if result.is_err() { break; }
+            }
             if let Err(e) = result {
                 log::error!("Failed to write frame to ffmpeg: {}", e);
                 if let Some(rec) = self.recorder.take() {
@@ -9184,6 +9194,13 @@ impl ApplicationHandler for App {
         let menu_bar = MenuBar::new(&gpu.device, gpu.config.format, &window);
         let (off_w, off_h) = gpu.params.export_resolution.dimensions();
         gpu.offline_target = Some(OfflineTarget::new(&gpu.device, off_w, off_h, gpu.config.format));
+        // ABSTRAKT_RECORD_SECS=N: start the F12 recorder now, stop after N s of
+        // wall time (verifies recording duration without key injection).
+        if let Some(secs) = std::env::var("ABSTRAKT_RECORD_SECS").ok().and_then(|v| v.parse::<f32>().ok()) {
+            // Started from the frame loop ~2 s in: the window's initial resize
+            // finalizes any active recording.
+            gpu.auto_record_secs = Some(secs);
+        }
         // ABSTRAKT_EXPLOSIONS=1 starts with the explosion sparks on (testing).
         if std::env::var_os("ABSTRAKT_EXPLOSIONS").is_some() {
             gpu.params.explosion_enabled = true;
@@ -10330,6 +10347,16 @@ impl ApplicationHandler for App {
                     }
                 }
 
+                if let Some(limit) = gpu.auto_record_secs {
+                    match gpu.recorder.as_ref() {
+                        None if gpu.start_time.elapsed().as_secs_f32() > 2.0 => gpu.toggle_recording(),
+                        Some(rec) if rec.elapsed().as_secs_f32() >= limit => {
+                            gpu.auto_record_secs = None;
+                            gpu.toggle_recording();
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(fps) = self.fps.tick() {
                     let title = if let Some(rec) = gpu.recorder.as_ref() {
                         let secs = rec.elapsed().as_secs();
