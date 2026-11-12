@@ -650,9 +650,11 @@ impl Default for VisualParams {
             distortion_enabled: false,
             distortion_amplitude: 0.05,
             distortion_frequency: 3.0,
-            distortion_plus_enabled: false,
-            distortion_plus_yaw:     0.0,
-            distortion_plus_pitch:   0.0,
+            // Distortion tools ON by default at moderate strength (headroom
+            // left for audio/random). Saved presets keep their own values.
+            distortion_plus_enabled: true,
+            distortion_plus_yaw:     10.0,
+            distortion_plus_pitch:   6.0,
             distortion_plus_roll:    0.0,
             midi_shake_enabled:  true,
             audio_shake_enabled: false,
@@ -719,7 +721,7 @@ impl Default for VisualParams {
             bezold_enabled:        false,
             bezold_strength:       0.50,
             bezold_radius:         3.0,
-            micro_swirl_enabled:   false,
+            micro_swirl_enabled:   true,
             micro_swirl_density:   10.0,
             micro_swirl_amplitude: 0.8,
             micro_swirl_speed:     0.35,
@@ -10375,6 +10377,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_defaults_have_both_distortion_tools_on() {
+        let p = VisualParams::default();
+        assert!(p.distortion_plus_enabled && p.micro_swirl_enabled);
+        assert!(p.distortion_plus_yaw.abs() < 90.0, "moderate, not max");
+        assert!(ghost::GhostParams::default().enabled);
+    }
+
+    #[test]
+    fn old_preset_keeps_its_own_distortion_values() {
+        // A preset saved before jewel/ghost existed, with both tools OFF.
+        let mut v = serde_json::to_value(Preset::from_params(&VisualParams::default())).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("jewel"); o.remove("skin_source"); o.remove("ghost");
+        o.insert("distortion_plus_enabled".into(), false.into());
+        o.insert("micro_swirl_enabled".into(), false.into());
+        let preset: Preset = serde_json::from_value(v).unwrap();
+        let mut p = VisualParams::default();
+        preset.apply_to_params(&mut p);
+        assert!(!p.distortion_plus_enabled && !p.micro_swirl_enabled);
+        assert_eq!(preset.ghost, ghost::GhostParams::default());
+        assert_eq!(preset.skin_source, jewel::SkinSource::Image);
+    }
 
     fn non_default_params() -> VisualParams {
         VisualParams {
