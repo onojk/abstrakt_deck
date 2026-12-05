@@ -27,3 +27,5 @@ flatpak/*.log
 packaging/windows/vendor/
 packaging/windows/out/
 *.pfx
+flatpak/.fp-repo/
+flatpak/.fp-build/
