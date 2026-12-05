@@ -30,5 +30,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # .cargo/config.toml points cargo at vendor/ for the offline PPA build,
+      # but vendor/ is not in git. Use crates.io on the runner instead.
+      - name: Use crates.io instead of vendor/
+        run: rm -f .cargo/config.toml
+
       - name: Run Tests
         run: cargo test --verbose
