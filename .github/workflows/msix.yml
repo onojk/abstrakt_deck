@@ -1,0 +1,37 @@
+name: MSIX (Microsoft Store)
+
+# Builds the unsigned Store package on a GitHub-hosted Windows runner.
+# Download the artifact and upload the .msix to Partner Center; the Store signs it.
+on:
+  workflow_dispatch:
+  push:
+    tags: [ "v*" ]
+
+jobs:
+  msix:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # .cargo/config.toml points cargo at vendor/ (for the offline PPA build),
+      # but vendor/ is not in git. Keep only the static-CRT setting.
+      - name: Use crates.io instead of vendor/
+        shell: pwsh
+        run: |
+          Set-Content .cargo/config.toml "[target.x86_64-pc-windows-msvc]`nrustflags = [`"-C`", `"target-feature=+crt-static`"]`n"
+          Get-Content .cargo/config.toml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build MSIX
+        shell: pwsh
+        run: packaging\windows\build-msix.ps1
+
+      - name: Upload MSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: abstrakt-deck-msix
+          path: packaging/windows/out/*.msix
+          if-no-files-found: error
