@@ -41,6 +41,16 @@
   <url type="bugtracker">https://github.com/onojk/abstrakt_deck/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.12" date="2026-12-04">
+      <description>
+        <p>Adds jewel skins: procedural, audio-reactive 2.5D skins for the kaleidoscope panels in six families with slither, roll and churn motion. Adds a spark ghost layer, random locks, and a first-launch photosensitivity notice with Reduced Motion mode and a flash limiter.</p>
+      </description>
+    </release>
+    <release version="0.1.9" date="2026-11-08">
+      <description>
+        <p>Fixes F12 recordings playing back in slow motion; recordings now run in real time at 30 fps on any display refresh rate. Adds Windows support.</p>
+      </description>
+    </release>
     <release version="0.1.8" date="2026-07-24"/>
   </releases>
 </component>

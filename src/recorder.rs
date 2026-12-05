@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::time::Instant;
 
 /// Output frame rate. Capture is paced to this on the wall clock, so file
@@ -31,7 +31,7 @@ impl Recorder {
 
         log::info!("Starting recording to {}", output_path.display());
 
-        let mut ffmpeg = Command::new("ffmpeg")
+        let mut ffmpeg = crate::ffmpeg::command()
             .args([
                 "-y",
                 "-f", "rawvideo",
@@ -50,7 +50,7 @@ impl Recorder {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!(
-                "Failed to spawn ffmpeg: {} (is ffmpeg installed? `sudo apt install ffmpeg`)", e
+                "Failed to spawn ffmpeg: {} ({})", e, crate::ffmpeg::install_hint()
             ))?;
 
         let ffmpeg_stdin = ffmpeg.stdin.take()
@@ -75,9 +75,15 @@ impl Recorder {
     }
 
     pub fn submit_frame(&mut self, data: &[u8]) -> Result<(), String> {
-        self.ffmpeg_stdin.write_all(data)
-            .map_err(|e| format!("Failed to write frame: {}", e))?;
-        self.frame_count += 1;
+        let due = self.frames_due();
+        loop {
+            self.ffmpeg_stdin.write_all(data)
+                .map_err(|e| format!("Failed to write frame: {}", e))?;
+            self.frame_count += 1;
+            if self.frame_count >= due {
+                break;
+            }
+        }
         Ok(())
     }
 

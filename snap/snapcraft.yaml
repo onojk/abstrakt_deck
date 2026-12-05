@@ -1,6 +1,6 @@
 name: abstrakt-deck
 title: Abstrakt Deck
-version: '0.1.8'
+version: '0.1.12'
 summary: Audio-reactive kaleidoscope visualizer with MIDI input and video export
 description: |
   Abstrakt Deck turns live audio into generative visuals in real time. Feed it
